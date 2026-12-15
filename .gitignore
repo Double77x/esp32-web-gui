@@ -4,3 +4,5 @@
 .vscode/launch.json
 .vscode/ipch
 src/secrets.cpp
+# Photos originales (non retouchées)
+image/IMG_*

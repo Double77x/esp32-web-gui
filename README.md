@@ -4,11 +4,11 @@ This is a comprehensive, WiFi-enabled, touch-screen smart ticker for stocks, wea
 
 The device automatically rotates through user-defined lists of stocks and weather locations. The screen can be tapped at any time to toggle between modes.
 
-![1763383603735](image/README/1763383603735.png)
+![Stocks page](image/stocks.jpg)
 
-![1763383813489](image/README/1763383813489.jpg)
+![Weather page](image/weather.jpg)
 
-![1763384060312](image/README/1763384060312.png)
+![Overview page](image/overview.jpg)
 
 ## Features
 
