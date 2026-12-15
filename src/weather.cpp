@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include "Free_Fonts.h" // For FSSB12, FSSB18, etc.
 #include <time.h>       // For gmtime()
+#include <vector>
 
 // --- HELPER: Convert WMO code to Text ---
 String getWeatherDescription(int code) {
@@ -98,152 +99,150 @@ void drawWeatherIcon(int x, int y, int code, int size, bool isNight) {
   }
 }
 
-// --- MAIN FUNCTION ---
-void fetchAndDisplayWeather(String locationName) {
-  Serial.printf("Fetching weather for: %s\n", locationName.c_str());
-  
-  drawHeader("Weather");
-  drawFooter(PAGE_WEATHER);
-  drawStatusMessage("Finding location...", CAT_MUTED);
+// =========================================================================
+// DATA (cache filled by the background updater, see updater.cpp)
+// =========================================================================
+static std::vector<WeatherData *> s_weather;
 
-  String lat, lon;
+WeatherData &getWeather(const String &location) {
+  for (auto *w : s_weather) if (w->location == location) return *w;
+  WeatherData *w = new WeatherData();
+  w->location = location;
+  s_weather.push_back(w);
+  return *w;
+}
 
-  // --- Step 1: Geocoding ---
-  { 
-    String locNameFormatted = locationName;
-    locNameFormatted.trim();
-    if (locNameFormatted.indexOf(',') != -1) locNameFormatted.replace(", ", "&");
-    locNameFormatted.replace(" ", "+");
-    
-    String geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name=" + locNameFormatted + "&count=1";
-    String geoResponse = HTTPSRequest(geoUrl, open_meteo_ca);
-    
-    DynamicJsonDocument geoDoc(1024);
-    DeserializationError geoError = deserializeJson(geoDoc, geoResponse);
+bool updateWeather(WeatherData &w, uint32_t maxAgeMs) {
+  if (w.valid && millis() - w.fetchedAt < maxAgeMs) return true;
+  if (w.geoFailed && millis() - w.fetchedAt < 30UL * 60UL * 1000UL) return false;
 
-    if (geoError || !geoDoc.containsKey("results") || geoDoc["results"].size() == 0) {
-      drawStatusMessage("Loc Error", CAT_RED);
-      return;
+  // --- Step 1: Geocoding (only once per city) ---
+  if (!w.geocoded) {
+    String q = w.location;
+    q.trim();
+    if (q.indexOf(',') != -1) q.replace(", ", "&");
+    q.replace(" ", "+");
+
+    // Only keep lat/lon: big cities return long lists (postcodes...)
+    StaticJsonDocument<128> filter;
+    filter["results"][0]["latitude"] = true;
+    filter["results"][0]["longitude"] = true;
+    DynamicJsonDocument geo(512);
+    bool ok = httpsGetJson("https://geocoding-api.open-meteo.com/v1/search?name=" + q + "&count=1",
+                           open_meteo_ca, geo, &filter);
+    if (!ok || geo["results"].size() == 0) {
+      Serial.printf("Geocoding failed for '%s'\n", w.location.c_str());
+      w.geoFailed = ok; // "not found" is remembered, network errors are retried
+      w.fetchedAt = millis();
+      return false;
     }
-    lat = geoDoc["results"][0]["latitude"].as<String>();
-    lon = geoDoc["results"][0]["longitude"].as<String>();
-  } 
+    w.lat = geo["results"][0]["latitude"];
+    w.lon = geo["results"][0]["longitude"];
+    w.geocoded = true;
+    w.geoFailed = false;
+  }
 
-  // --- Step 2: Forecast API ---
-  drawStatusMessage("Fetching data...", CAT_MUTED);
-  
-  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon;
-  url += "&current=temperature_2m,weather_code,is_day"; 
+  // --- Step 2: Forecast ---
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(w.lat, 4) + "&longitude=" + String(w.lon, 4);
+  url += "&current=temperature_2m,weather_code,is_day";
   url += "&daily=weather_code,temperature_2m_max,temperature_2m_min";
   url += "&temperature_unit=celsius&timeformat=unixtime&forecast_days=4";
-  
-  String response = HTTPSRequest(url, open_meteo_ca);
+
   DynamicJsonDocument doc(4096);
-  DeserializationError error = deserializeJson(doc, response);
+  if (!httpsGetJson(url, open_meteo_ca, doc) || !doc.containsKey("current") || !doc.containsKey("daily")) {
+    Serial.printf("Forecast failed for '%s'\n", w.location.c_str());
+    return false;
+  }
+
+  w.temp = doc["current"]["temperature_2m"].as<int>();
+  w.code = doc["current"]["weather_code"].as<int>();
+  JsonArray t = doc["daily"]["time"];
+  w.days = min((int)t.size(), 4);
+  for (int i = 0; i < w.days; i++) {
+    w.dayTime[i] = doc["daily"]["time"][i].as<long>();
+    w.dayCode[i] = doc["daily"]["weather_code"][i].as<int>();
+    w.dayMax[i] = doc["daily"]["temperature_2m_max"][i].as<int>();
+    w.dayMin[i] = doc["daily"]["temperature_2m_min"][i].as<int>();
+  }
+  w.valid = true;
+  w.fetchedAt = millis();
+  return true;
+}
+
+// =========================================================================
+// DISPLAY (from the cache only: instant)
+// =========================================================================
+void displayWeather(const WeatherData &w) {
+  String title = "Weather";
+  for (size_t i = 0; i < weatherLocationList.size(); i++) {
+    if (weatherLocationList[i] == w.location) {
+      title += " " + String(i + 1) + "/" + String(weatherLocationList.size());
+      break;
+    }
+  }
 
   tft.fillScreen(CAT_BG);
-  drawHeader("Weather");
+  drawHeader(title);
   drawFooter(PAGE_WEATHER);
-  tft.setTextDatum(MC_DATUM); 
 
-  if (error || !doc.containsKey("current") || !doc.containsKey("daily")) {
-    drawStatusMessage("API Error", CAT_RED);
+  String name = asciiOnly(w.location);
+  if (!w.valid) {
+    tft.setTextDatum(MC_DATUM);
+    tft.setFreeFont(FSS12);
+    if (w.geoFailed) {
+      tft.setTextColor(CAT_RED);
+      tft.drawString("Location not found: " + name, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2);
+    } else {
+      tft.setTextColor(CAT_MUTED);
+      tft.drawString("Loading weather for " + name + "...", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2);
+    }
     return;
   }
 
-  // --- Step 3: Draw MAIN Current Weather ---
-  String tempToday = String(doc["current"]["temperature_2m"].as<int>()); 
-  int codeToday = doc["current"]["weather_code"].as<int>();
-  String descToday = getWeatherDescription(codeToday);
-  
-  String maxToday = String(doc["daily"]["temperature_2m_max"][0].as<int>());
-  String minToday = String(doc["daily"]["temperature_2m_min"][0].as<int>());
-
-  // Location Name
-  tft.setTextColor(CAT_MUTED, CAT_BG);
-  #if USE_FREE_FONTS
+  // --- Current weather ---
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(CAT_MUTED);
   tft.setFreeFont(FSSB12);
-  #else
-  tft.setTextFont(4);
-  #endif
-  tft.drawString(locationName, SCREEN_WIDTH / 2, HEADER_H + 15);
+  tft.drawString(name, SCREEN_WIDTH / 2, HEADER_H + 20);
 
-  // Large Weather Icon 
-  drawWeatherIcon(80, 95, codeToday, 50); 
+  drawWeatherIcon(150, 92, w.code, 56);
 
-  // Big Temp 
-  tft.setTextColor(CAT_TEXT, CAT_BG);
-  tft.setTextDatum(ML_DATUM); 
-  #if USE_FREE_FONTS
-  tft.setFreeFont(FSSB24); 
-  #else
-  tft.setTextFont(8);
-  #endif
-  tft.drawString(tempToday + "C", 140, 85);
-  
-  // Manual degree circle
-  int tempWidth = tft.textWidth(tempToday);
-  tft.drawCircle(140 + tempWidth + 6, 70, 3, CAT_TEXT); 
+  String temp = String(w.temp);
+  tft.setTextColor(CAT_TEXT);
+  tft.setTextDatum(ML_DATUM);
+  tft.setFreeFont(FSSB24);
+  tft.drawString(temp + "C", 215, 95);
+  int tempWidth = tft.textWidth(temp);
+  tft.drawCircle(215 + tempWidth + 6, 82, 4, CAT_TEXT);
 
-  // Description & High/Low 
-  tft.setTextDatum(MC_DATUM); 
-  tft.setTextColor(CAT_ACCENT, CAT_BG);
-  #if USE_FREE_FONTS
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(CAT_ACCENT);
   tft.setFreeFont(FSSB9);
-  #else
-  tft.setTextFont(2);
-  #endif
-  String subText = descToday + " (" + maxToday + "/" + minToday + ")";
-  tft.drawString(subText, SCREEN_WIDTH / 2, 135);
+  String sub = getWeatherDescription(w.code);
+  if (w.days > 0) sub += " (H:" + String(w.dayMax[0]) + "/L:" + String(w.dayMin[0]) + ")";
+  tft.drawString(sub, SCREEN_WIDTH / 2, 150);
 
-  // --- Step 4: Draw 3-Day Forecast ---
-  tft.drawFastHLine(10, 150, SCREEN_WIDTH - 20, CAT_MUTED);
-
-  JsonArray dailyTime = doc["daily"]["time"];
-  JsonArray dailyCode = doc["daily"]["weather_code"];
-  JsonArray dailyMax = doc["daily"]["temperature_2m_max"];
-  JsonArray dailyMin = doc["daily"]["temperature_2m_min"];
-
-  int cardWidth = (SCREEN_WIDTH - 20) / 3; 
-  int startY = 160;
-  
-  for (int i = 1; i <= 3; i++) {
-    if (dailyTime.size() <= i) break;
-
+  // --- 3-day forecast ---
+  tft.drawFastHLine(10, 164, SCREEN_WIDTH - 20, CAT_MUTED);
+  int cardWidth = (SCREEN_WIDTH - 20) / 3;
+  int startY = 178;
+  for (int i = 1; i <= 3 && i < w.days; i++) {
     int centerX = 10 + (cardWidth * (i - 1)) + (cardWidth / 2);
-    
-    time_t time = dailyTime[i];
-    String day = getDayOfWeek(time);
-    int code = dailyCode[i];
-    int maxT = dailyMax[i].as<int>();
-    int minT = dailyMin[i].as<int>();
-    
-    // 1. Day Name
-    tft.setTextColor(CAT_TEXT, CAT_BG);
-    #if USE_FREE_FONTS
+
+    tft.setTextColor(CAT_TEXT);
     tft.setFreeFont(FSSB9);
-    #else
-    tft.setTextFont(2);
-    #endif
     tft.setTextDatum(MC_DATUM);
-    tft.drawString(day, centerX, startY);
+    tft.drawString(getDayOfWeek(w.dayTime[i]), centerX, startY);
 
-    // 2. Icon
-    drawWeatherIcon(centerX, startY + 28, code, 30); 
+    drawWeatherIcon(centerX - 35, startY + 34, w.dayCode[i], 30);
 
-    // 3. High / Low
-    tft.setTextColor(CAT_MUTED, CAT_BG);
-    tft.setTextDatum(MC_DATUM);
-    tft.drawString("/", centerX, startY + 58);
-
-    tft.setTextColor(CAT_WHITE, CAT_BG); 
-    tft.setTextDatum(MR_DATUM); 
-    tft.drawString(String(maxT), centerX - 5, startY + 58);
-
-    tft.setTextColor(CAT_GREY, CAT_BG);
-    tft.setTextDatum(ML_DATUM); 
-    tft.drawString(String(minT), centerX + 5, startY + 58);
-    
-    tft.setTextDatum(MC_DATUM); 
+    tft.setTextColor(CAT_MUTED);
+    tft.drawString("/", centerX + 35, startY + 34);
+    tft.setTextColor(CAT_WHITE);
+    tft.setTextDatum(MR_DATUM);
+    tft.drawString(String(w.dayMax[i]), centerX + 30, startY + 34);
+    tft.setTextColor(CAT_GREY);
+    tft.setTextDatum(ML_DATUM);
+    tft.drawString(String(w.dayMin[i]), centerX + 40, startY + 34);
   }
 }

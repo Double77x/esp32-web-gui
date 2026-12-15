@@ -49,7 +49,7 @@ void saveList(const char* path, std::vector<String>& list) {
 // --- Public Functions ---
 
 void loadConfig() {
-  if (!LittleFS.begin()) {
+  if (!LittleFS.begin(true)) { // format on first boot
     Serial.println("Failed to mount LittleFS");
     drawStatusMessage("Storage Error", CAT_RED);
     // Load defaults as a fallback
@@ -84,8 +84,10 @@ void loadConfig() {
   String wifiData = readFile("/wifi.json");
   StaticJsonDocument<256> wifiDoc;
   if (wifiData.length() > 0 && deserializeJson(wifiDoc, wifiData) == DeserializationError::Ok) {
-    currentSsid = wifiDoc["ssid"].as<String>();
-    currentPass = wifiDoc["pass"].as<String>();
+    // currentSsid = wifiDoc["ssid"].as<String>();
+    // currentPass = wifiDoc["pass"].as<String>();
+    currentSsid = ssid; // from secrets.h
+    currentPass = password; // from secrets.h
     Serial.printf("Loaded WiFi config for: %s\n", currentSsid.c_str());
   } else {
     Serial.println("No wifi.json found, loading default WiFi.");

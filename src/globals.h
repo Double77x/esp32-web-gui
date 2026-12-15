@@ -1,7 +1,7 @@
 #pragma once
 
 // Include main library headers for type definitions
-#include <TFT_eSPI.h>
+#include "display.h"     // TFT_eSPI-like wrapper over Arduino_GFX
 #include <XPT2046_Touchscreen.h>
 #include <ESPAsyncWebServer.h>
 #include <vector>        // For lists
@@ -10,12 +10,12 @@
 // ==========
 // Enum Definitions
 // ==========
-enum Page { PAGE_STOCKS, PAGE_WEATHER };
+enum Page { PAGE_STOCKS, PAGE_WEATHER, PAGE_OVERVIEW };
 
 // ==========
 // Hardware Objects
 // ==========
-extern TFT_eSPI tft;
+extern Display tft;
 extern XPT2046_Touchscreen ts;
 extern AsyncWebServer server;
 
@@ -24,6 +24,14 @@ extern AsyncWebServer server;
 // ==========
 extern Page currentPage;
 extern bool needsRedraw;
+extern int cpuUsage; // chip load in %, average of both cores (-1 = not measured yet)
+// Performance figures, served as JSON by /perf
+struct PerfStats {
+  volatile uint32_t frames, drawMs, flushMs; // last frame: drawing / sending to the LCD
+  volatile uint32_t maxLoopMs;               // longest main loop pass since the last /perf
+};
+extern PerfStats perf;
+extern bool pageLocked; // padlock in the header: true = auto-rotation paused
 extern String lastTicker; // For one-off fetch
 extern String lastWeatherLocation; // For one-off fetch
 
@@ -36,6 +44,15 @@ extern char upperString[100];
 // ==========
 extern String currentSsid;
 extern String currentPass;
+
+// Requests coming from the web server. The async web server runs in its
+// own task: it must never block or draw on the screen, so it only sets
+// these flags and the main loop does the work.
+extern volatile bool wifiConnectRequested;
+extern String pendingSsid;
+extern String pendingPass;
+extern volatile bool otaInProgress;
+extern volatile bool rebootRequested;
 
 // ==========
 // Rotation Lists & State

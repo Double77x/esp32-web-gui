@@ -1,4 +1,8 @@
 #pragma once
+#include <Arduino.h>
+
+String readFile(const char* path);
+void writeFile(const char* path, const String& data);
 
 // Initializes LittleFS and loads all saved settings into their
 // global variables. If settings files don't exist, it loads

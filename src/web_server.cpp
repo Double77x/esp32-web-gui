@@ -5,6 +5,8 @@
 #include "utils.h"    // For to_upper
 #include "drawing.h"  // For updateHeaderIP(), drawStatusMessage()
 #include "persistence.h" // For saving settings
+#include "touch.h"
+#include "updater.h"     // DataLock: the lists are shared with the updater task
 #include <vector>
 #include <ArduinoJson.h>
 #include <algorithm> // For std::find
@@ -27,6 +29,7 @@ void setup_web_server() {
   // --- One-off Stock Fetch ---
   server.on("/get_stock", HTTP_GET, [] (AsyncWebServerRequest *request) {
     if (request->hasParam("ticker")) {
+      DataLock lock; // read by the UI and the updater
       lastTicker = request->getParam("ticker")->value();
       lastTicker.trim();
       lastTicker.toUpperCase();
@@ -38,6 +41,7 @@ void setup_web_server() {
   // --- One-off Weather Fetch ---
   server.on("/get_weather", HTTP_GET, [] (AsyncWebServerRequest *request) {
     if (request->hasParam("location")) {
+      DataLock lock; // read by the UI and the updater
       lastWeatherLocation = request->getParam("location")->value();
       lastWeatherLocation.trim();
       weatherInputUpdated = true; // Flag for main loop
@@ -47,6 +51,7 @@ void setup_web_server() {
 
   // --- API to load lists on web page ---
   server.on("/get_lists", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     StaticJsonDocument<1024> doc;
     JsonArray stocks = doc.createNestedArray("stocks");
     for (const String& ticker : stockTickerList) {
@@ -66,6 +71,7 @@ void setup_web_server() {
 
   // --- API to Add/Remove Stocks (No Redirect) ---
   server.on("/add_stock", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     if (request->hasParam("ticker")) {
       String newTicker = request->getParam("ticker")->value();
       newTicker.trim();
@@ -81,6 +87,7 @@ void setup_web_server() {
     request->send(200, "text/plain", "OK");
   });
   server.on("/remove_stock", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     if (request->hasParam("ticker")) {
       String tickerToRemove = request->getParam("ticker")->value();
       auto it = std::find(stockTickerList.begin(), stockTickerList.end(), tickerToRemove);
@@ -94,6 +101,7 @@ void setup_web_server() {
 
   // --- API to Add/Remove Locations (No Redirect) ---
   server.on("/add_location", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     if (request->hasParam("location")) {
       String newLoc = request->getParam("location")->value();
       newLoc.trim();
@@ -108,6 +116,7 @@ void setup_web_server() {
     request->send(200, "text/plain", "OK");
   });
   server.on("/remove_location", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     if (request->hasParam("location")) {
       String locToRemove = request->getParam("location")->value();
       auto it = std::find(weatherLocationList.begin(), weatherLocationList.end(), locToRemove);
@@ -121,6 +130,7 @@ void setup_web_server() {
 
   // --- NEW ENDPOINT: Update List Order ---
   server.on("/update_lists", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     if (request->hasParam("type") && request->hasParam("list")) {
       String type = request->getParam("type")->value();
       String listStr = request->getParam("list")->value();
@@ -172,6 +182,7 @@ void setup_web_server() {
 
   // --- NEW ENDPOINT: Restore Default Lists ---
   server.on("/restore_defaults", HTTP_GET, [](AsyncWebServerRequest *request){
+    DataLock lock;
     Serial.println("Restoring default lists from secrets...");
     
     // Copy from secrets (defined in secrets.cpp, extern in secrets.h)
@@ -205,43 +216,11 @@ void setup_web_server() {
       String newPass = request->getParam("pass")->value();
 
       if (newSsid.length() > 0) {
-        Serial.printf("Connecting to new network: %s\n", newSsid.c_str());
-        drawStatusMessage("Connecting...", CAT_ACCENT);
-        
-        currentSsid = newSsid; // Update global
-        currentPass = newPass; // Update global
-        
-        WiFi.disconnect();
-        WiFi.begin(currentSsid.c_str(), currentPass.c_str());
-        
-        // Wait 10 seconds for connection
-        int retries = 0;
-        while (WiFi.status() != WL_CONNECTED && retries < 20) {
-          delay(500);
-          Serial.print(".");
-          retries++;
-        }
-
-        if (WiFi.status() == WL_CONNECTED) {
-          Serial.println("\nNew network connected!");
-          updateHeaderIP(); // Redraw header with new IP
-          saveWifiConfig(); // Save the new working config
-        } else {
-          Serial.println("\nFailed to connect. Reverting to default.");
-          drawStatusMessage("Connection Failed", CAT_RED);
-          // Revert to default logic (from secrets.h)
-          currentSsid = ssid;
-          currentPass = password;
-          WiFi.disconnect();
-          WiFi.begin(currentSsid.c_str(), currentPass.c_str());
-          saveWifiConfig(); // Re-save the default
-          // Wait for default to connect
-          while (WiFi.status() != WL_CONNECTED) {
-            delay(500);
-            Serial.print("r");
-          }
-          updateHeaderIP();
-        }
+        // Handled by the main loop (blocking here would trip the
+        // async_tcp watchdog and freeze the web server).
+        pendingSsid = newSsid;
+        pendingPass = newPass;
+        wifiConnectRequested = true;
       }
     }
     request->redirect("/");
@@ -260,35 +239,36 @@ void setup_web_server() {
   // Handler for the firmware file upload
   server.on("/update", HTTP_POST,
     [](AsyncWebServerRequest *request) {
-      // This is called when the update is complete
-      AsyncWebServerResponse *response = request->beginResponse(302, "text/plain", "Please wait while the device reboots...");
-      response->addHeader("Location", "/ota_success");
+      // Called once the whole file has been received
+      bool ok = !Update.hasError();
+      AsyncWebServerResponse *response;
+      if (ok) {
+        response = request->beginResponse(302, "text/plain", "Please wait while the device reboots...");
+        response->addHeader("Location", "/ota_success");
+        rebootRequested = true; // main loop reboots once the response is sent
+      } else {
+        response = request->beginResponse(500, "text/plain", String("OTA failed: ") + Update.errorString());
+        otaInProgress = false;
+      }
       response->addHeader("Connection", "close");
       request->send(response);
-      
-      ESP.restart(); // Restart the ESP
-      
     },
     [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
-      // This is called for each chunk of the file
+      // Called for each chunk of the file
       if (index == 0) {
         Serial.printf("OTA Update Start: %s\n", filename.c_str());
-        drawStatusMessage("OTA Update...", CAT_ACCENT);
-        
-        // Start the update process
+        otaInProgress = true;
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { // Use max available space
           Update.printError(Serial);
         }
       }
 
-      // Write the chunk to the flash
-      if (len) {
+      if (len && !Update.hasError()) {
         if (Update.write(data, len) != len) {
           Update.printError(Serial);
         }
       }
 
-      // If this is the last chunk
       if (final) {
         if (Update.end(true)) { // true to commit the update
           Serial.printf("Update Success: %u bytes\n", index + len);
@@ -298,6 +278,28 @@ void setup_web_server() {
       }
     }
   );
+
+  // --- Performance figures (maxLoopMs is reset on each call) ---
+  server.on("/perf", HTTP_GET, [](AsyncWebServerRequest *request){
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "{\"frames\":%lu,\"draw_ms\":%lu,\"flush_ms\":%lu,\"max_loop_ms\":%lu,"
+             "\"heap_free\":%lu,\"heap_min\":%lu,\"heap_block\":%lu,\"uptime_s\":%lu,\"reset_reason\":%d,\"cpu\":%d}",
+             (unsigned long)perf.frames, (unsigned long)perf.drawMs, (unsigned long)perf.flushMs,
+             (unsigned long)perf.maxLoopMs,
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned long)(millis() / 1000), (int)esp_reset_reason(), cpuUsage);
+    perf.maxLoopMs = 0;
+    request->send(200, "application/json", buf);
+  });
+
+  // --- Restart the on-screen touch calibration ---
+  server.on("/calibrate_touch", HTTP_GET, [](AsyncWebServerRequest *request){
+    touchCalibrationRequested = true;
+    request->send(200, "text/plain", "Touch the 4 targets shown on the screen.");
+  });
 
   server.onNotFound(notFound);
   server.begin();

@@ -1,7 +1,9 @@
 #pragma once
 #include <Arduino.h>
+#include "finance.h"
 
-void fetchAndDisplayTicker(String ticker);
+// Stock page, drawn from the cache: logo, price, ranges, analysts, news...
+void displayTicker(const StockInfo &s);
 
-// Helper to draw the visual range bar
-void drawPriceBar(float low, float high, float current, uint16_t color);
+// Overview page: every stock of the rotation list on one screen
+void displayOverview();
